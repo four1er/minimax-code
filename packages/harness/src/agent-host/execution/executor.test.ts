@@ -73,6 +73,7 @@ import { CHECKPOINT_SYSTEM_PROMPT } from '../../compaction/execution/checkpoint-
 import { fitsReminderInFinalRequest } from '../runner/reminder/reminder-admission.js';
 import { createAutomaticContextCompactionHook } from '../compaction/context-compaction.js';
 import { LocalAgentTurnRunner } from '../runner/local-agent-turn-runner.js';
+import { missingTurnToolMessage } from '../runner/turn-runner-support.js';
 import { createPtcRunCodeTool } from '../runner/ptc/run-code-tool.js';
 import { NativeLocalTurnExecutionPreparationSource } from '../assembly/local-turn-execution-preparation.js';
 import { LocalTurnInputPreparer } from '../assembly/local-turn-input-preparation.js';
@@ -6858,8 +6859,11 @@ function ptcReply(
 async function runPtcCompactionScenario(scenario: {
   readonly ptcEnabled: boolean;
   readonly history: readonly unknown[];
-  /** Main (non-checkpoint) responses: true = filler text plus a direct `read` call. */
-  readonly script: readonly boolean[];
+  /**
+   * Main (non-checkpoint) responses: true = filler text plus a direct `read` call; a block
+   * list is the whole response, ending in tool use.
+   */
+  readonly script: readonly (boolean | readonly unknown[])[];
   readonly backgroundTask?: boolean;
 }) {
   const requests: { readonly checkpoint: boolean; readonly messages: unknown[] }[] = [];
@@ -6873,7 +6877,9 @@ async function runPtcCompactionScenario(scenario: {
     requests.push({ checkpoint, messages: structuredClone(messages) });
     if (checkpoint) return ptcReply(model, [{ type: 'text', text: PTC_CHECKPOINT_TEXT }], 'stop');
     const index = mainIndex++;
-    return scenario.script[index]
+    const step = scenario.script[index];
+    if (Array.isArray(step)) return ptcReply(model, step, 'toolUse');
+    return step
       ? ptcReply(
           model,
           [
@@ -7141,6 +7147,111 @@ describe('LocalRuntimeTurnExecutor PTC reminder across real automatic compaction
     expect(logger.warn).toHaveBeenCalledWith(
       { session_id: 'session-1', turn_id: 'turn-1' },
       'ptc reminder unavailable for compaction restore',
+    );
+  });
+});
+
+type PtcToolResult = {
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly isError: boolean;
+};
+const ptcToolResultsOf = (request: readonly unknown[] | undefined) =>
+  (request ?? [])
+    .filter((message) => (message as { readonly role?: string }).role === 'toolResult')
+    .map((message) => {
+      const result = message as PtcToolResult;
+      return [result.toolCallId, result.toolName, result.isError, ptcTextOf(message)];
+    });
+const ptcDirectCall = (id: string, name: string) => ({
+  type: 'toolCall',
+  id,
+  name,
+  arguments: { path: '/a' },
+});
+const SDK_READ_ANSWER =
+  'is not a top-level tool in this turn, so the call did not run. Call it inside run_code instead: await tools["read"]({ ... }).';
+
+describe('LocalRuntimeTurnExecutor PTC direct calls with run_code SDK names', () => {
+  it('answers tools.<child> in any letter case with the run_code call, and runs nothing', async () => {
+    const run = await runPtcCompactionScenario({
+      ptcEnabled: true,
+      history: PTC_SMALL_HISTORY,
+      script: [
+        [ptcDirectCall('sdk-read', 'tools.read'), ptcDirectCall('sdk-upper', 'Tools.READ')],
+        false,
+      ],
+    });
+    expect(run.main).toHaveLength(2);
+    expect(ptcToolResultsOf(run.main[1])).toEqual([
+      ['sdk-read', 'tools.read', true, `tools.read ${SDK_READ_ANSWER}`],
+      ['sdk-upper', 'Tools.READ', true, `Tools.READ ${SDK_READ_ANSWER}`],
+    ]);
+    expect(JSON.stringify(run.main[1])).not.toContain('read ok');
+    expect(JSON.stringify(run.logger.info.mock.calls)).not.toContain(
+      'ptc hidden tool called directly',
+    );
+  });
+
+  it('answers tools.<name> that names no run_code tool with an error the model can act on', async () => {
+    const run = await runPtcCompactionScenario({
+      ptcEnabled: true,
+      history: PTC_SMALL_HISTORY,
+      script: [[ptcDirectCall('sdk-unknown', 'tools.nope')], false],
+    });
+    expect(ptcToolResultsOf(run.main[1])).toEqual([
+      [
+        'sdk-unknown',
+        'tools.nope',
+        true,
+        'tools.nope is not a tool in this turn, so the call did not run. No run_code tool is named "nope"; call a listed tool inside run_code: await tools["<tool_name>"]({ ... }).',
+      ],
+    ]);
+  });
+
+  it('still runs a run_code child called directly by its exact name as the native tool', async () => {
+    const run = await runPtcCompactionScenario({
+      ptcEnabled: true,
+      history: PTC_SMALL_HISTORY,
+      script: [[ptcDirectCall('bare-read', 'read')], false],
+    });
+    const [result] = ptcToolResultsOf(run.main[1]);
+    expect(result?.slice(0, 3)).toEqual(['bare-read', 'read', false]);
+    expect(result?.[3]).toContain('read ok');
+    expect(result?.[3]).toContain('Do not call read directly in this turn.');
+  });
+
+  it('leaves a Turn without PTC on the missing-tool error it always had', async () => {
+    const run = await runPtcCompactionScenario({
+      ptcEnabled: false,
+      history: PTC_SMALL_HISTORY,
+      script: [[ptcDirectCall('sdk-read', 'tools.read')], false],
+    });
+    expect(ptcToolResultsOf(run.main[1])).toEqual([
+      ['sdk-read', 'tools.read', true, 'Tool tools.read not found'],
+    ]);
+  });
+
+  it('matches letter case only when exactly one run_code tool fits, and never guesses', () => {
+    const children = [ptcChildTool('Read'), ptcChildTool('read'), ptcChildTool('bash')];
+    expect(missingTurnToolMessage('tools.Read', children)).toBe(
+      'tools.Read is not a top-level tool in this turn, so the call did not run. Call it inside run_code instead: await tools["Read"]({ ... }).',
+    );
+    expect(missingTurnToolMessage('tools.READ', children)).toBe(
+      'tools.READ is not a top-level tool in this turn, so the call did not run. More than one run_code tool matches it apart from letter case (Read, read); call the exact name inside run_code: await tools["<tool_name>"]({ ... }).',
+    );
+    expect(missingTurnToolMessage('TOOLS.BASH', children)).toBe(
+      'TOOLS.BASH is not a top-level tool in this turn, so the call did not run. Call it inside run_code instead: await tools.bash({ command: ... }).',
+    );
+    expect(missingTurnToolMessage('Bash', children)).toBe(
+      'Bash is not a top-level tool in this turn, so the call did not run. Call it inside run_code instead: await tools.bash({ command: ... }).',
+    );
+    // A bare name no run_code tool matches keeps Pi's own missing-tool error.
+    expect(missingTurnToolMessage('nope', children)).toBeUndefined();
+    // Without PTC only run_code has its own answer.
+    expect(missingTurnToolMessage('tools.read', undefined)).toBeUndefined();
+    expect(missingTurnToolMessage('run_code', undefined)).toBe(
+      'run_code is disabled for this turn. Use the current native tool catalog.',
     );
   });
 });

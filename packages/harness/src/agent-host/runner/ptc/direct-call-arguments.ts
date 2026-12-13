@@ -85,7 +85,7 @@ export function withDirectCallArguments(tool: RuntimeTool): RuntimeTool {
 }
 
 /** English like the other host lines the model reads; same call forms as the v10 rejection. */
-function runCodeHint(toolName: string): string {
+export function runCodeHint(toolName: string): string {
   return toolName === 'bash'
     ? 'Call it inside run_code instead: await tools.bash({ command: ... }).'
     : `Call it inside run_code instead: await tools[${JSON.stringify(toolName)}]({ ... }).`;

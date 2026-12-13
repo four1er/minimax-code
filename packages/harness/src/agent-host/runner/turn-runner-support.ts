@@ -25,6 +25,7 @@ import type {
 import { turnYieldRunOptions } from '../execution/turn-execution-policy.js';
 import { forwardAbortSignals, type ForwardedAbortSignal } from '../turn-yield/abort-forwarding.js';
 import { deriveLocalTurnRuntimeOutcome } from './turn-outcome.js';
+import { ptcSdkStyleNameMessage } from './ptc-direct-call-wiring.js';
 
 export interface LocalPiTurnRunner {
   /** PiTurnRunner 返回网关打回结果；本地送审路径不读它。 */
@@ -50,7 +51,8 @@ export function missingTurnToolMessage(
   toolName: string,
   childTools: readonly RuntimeTool[] | undefined,
 ): string | undefined {
-  if (!childTools && toolName === 'run_code')
+  if (childTools) return ptcSdkStyleNameMessage(toolName, childTools);
+  if (toolName === 'run_code')
     return 'run_code is disabled for this turn. Use the current native tool catalog.';
   return undefined;
 }

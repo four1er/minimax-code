@@ -19,6 +19,7 @@ import { legacyMavisToolRefusal } from './policy/mavis-moved-refusal.js';
 import { ptcMcpInvokeRefusalTool } from '../assembly/local-turn-tool-ptc/ptc-unavailable-tools.js';
 import {
   prepareDirectCallArguments,
+  runCodeHint,
   withDirectCallArguments,
 } from './ptc/direct-call-arguments.js';
 import {
@@ -128,6 +129,47 @@ function resolveDirectPtcChildTool(
   context.ptcObserver?.directCallResolved(toolCall.id, prepared.valid);
   reminder.noteResolved(toolCall, prepared.valid);
   return withDirectCallArguments(tool);
+}
+
+const RUN_CODE_SDK_PREFIX = /^tools\./i;
+
+/**
+ * The missing-tool answer on a PTC Turn for a direct call whose name only
+ * resembles a run_code child: the SDK form `tools.read` (any letter case of
+ * the prefix) or the child's name in another letter case. Without it Pi
+ * answers "Tool tools.read not found", which tells the model neither that the
+ * call did not run nor how to make it.
+ *
+ * Such a call is answered, never run under the child's name. Pi runs a
+ * resolved tool only under the name the model called, so running it would
+ * hand the permission gate, the Plugin hooks and the tool source lookup
+ * `tools.read` instead of `read`, and no rule written for `read` would apply.
+ * A letter-case match must be the only one; when two children differ only by
+ * case the answer names them instead of picking one. A bare name no child
+ * matches in any case keeps Pi's own error.
+ */
+export function ptcSdkStyleNameMessage(
+  toolName: string,
+  childTools: readonly RuntimeTool[],
+): string | undefined {
+  const prefixed = RUN_CODE_SDK_PREFIX.test(toolName);
+  const name = toolName.replace(RUN_CODE_SDK_PREFIX, '');
+  const exact = childTools.find((tool) => tool.def.name === name)?.def.name;
+  const folded = name.toLowerCase();
+  const caseMatches = exact
+    ? [exact]
+    : childTools
+        .map((tool) => tool.def.name)
+        .filter((candidate) => candidate.toLowerCase() === folded);
+  const notTopLevel = `${toolName} is not a top-level tool in this turn, so the call did not run.`;
+  const [only] = caseMatches;
+  if (only !== undefined && caseMatches.length === 1) return `${notTopLevel} ${runCodeHint(only)}`;
+  if (caseMatches.length > 1) {
+    const names = [...caseMatches].sort().join(', ');
+    return `${notTopLevel} More than one run_code tool matches it apart from letter case (${names}); call the exact name inside run_code: await tools["<tool_name>"]({ ... }).`;
+  }
+  if (!prefixed) return undefined;
+  return `${toolName} is not a tool in this turn, so the call did not run. No run_code tool is named ${JSON.stringify(name)}; call a listed tool inside run_code: await tools["<tool_name>"]({ ... }).`;
 }
 
 function writePtcDirectCallEvent(
